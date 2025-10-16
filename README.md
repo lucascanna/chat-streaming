@@ -1,33 +1,57 @@
-# File System Chat Assistant
+# File System Chat Assistant with Streaming Input Mode
 
-A Next.js chat application with streaming AI responses powered by Claude Agent SDK. The agent can explore and answer questions about your file system in real-time.
+A Next.js chat application with **true streaming input mode** powered by Claude Agent SDK. Send multiple messages while the agent is processing, and they'll be queued and handled sequentially.
 
 ## Features
 
 - 🤖 **AI-Powered File System Assistant**: Uses Claude Agent SDK with built-in file system tools
-- 🌊 **Real-time Streaming**: Server-Sent Events (SSE) for instant response updates
-- 🔧 **Tool Usage Display**: See what files and directories the agent is accessing
+- 🌊 **True Streaming Input Mode**: Queue multiple messages while agent is responding
+- 📬 **Message Queue Visualization**: See queued messages in real-time
+- 🔧 **Tool Usage Display**: Watch the agent access files and directories
 - 💭 **Reasoning Visualization**: View the agent's thinking process (when available)
-- 🚀 **Streaming Input Mode**: Send new messages while previous responses are still streaming
+- ⚡ **Zero Latency Queuing**: Instant message delivery using Promise-based resolvers
 - 🎨 **Modern UI**: Beautiful, responsive interface with dark mode support
+- 🏗️ **Serverless Compatible**: Works on Vercel, Netlify, and other platforms
 
-## Architecture
+## Architecture: HTTP/2 + SSE with Shared Sessions
 
-### Backend (SSE + REST API)
-- **API Route**: `/app/api/chat/route.ts` - Handles chat requests with SSE streaming
-- **Claude Agent SDK**: Uses built-in tools for file system operations:
+This implementation achieves **true streaming input mode** without WebSockets:
+
+```
+Client → POST /api/chat (sessionId) → Session Manager → Message Queue
+                                            ↓
+                                    Async Generator
+                                            ↓
+                                    Claude Agent SDK
+                                            ↓
+                                    SSE Stream ← Client
+```
+
+### Backend Components
+
+#### 1. Session Manager (`lib/session-manager.ts`)
+- Manages active sessions and message queues in memory
+- Uses Promise-based resolvers for instant message delivery (no polling!)
+- Auto-cleanup of inactive sessions (30-minute timeout)
+
+#### 2. API Route (`app/api/chat/route.ts`)
+- **New Session**: Establishes SSE stream, starts async generator
+- **Existing Session**: Queues message via session manager
+- **Async Generator**: Pulls messages from queue and feeds to Claude Agent SDK
+
+#### 3. Claude Agent SDK Integration
+- Built-in file system tools:
   - `file_read` - Read file contents
   - `glob` - Search for files by pattern
   - `grep` - Search file contents
-  - `list_directory` - List directory contents
-  - `file_write` - Write files (disabled by permission mode)
   - And more...
+- Processes messages sequentially from the queue
 
 ### Frontend (React + TypeScript)
-- **Main UI**: `/app/page.tsx` - Chat interface with message display
+- **Session Management**: Generates and tracks unique session IDs
+- **Queue Visualization**: Shows pending messages in UI
+- **Dual Send Mode**: "Send" for new sessions, "Queue" for active sessions
 - **Real-time Updates**: Streams responses via SSE as they're generated
-- **Tool Visualization**: Shows active tool usage with status indicators
-- **Non-blocking Input**: Can send new messages while agent is responding
 
 ## Prerequisites
 
@@ -57,6 +81,17 @@ A Next.js chat application with streaming AI responses powered by Claude Agent S
 
 ## Usage
 
+### Streaming Input Mode Demo
+
+**Try this workflow to see streaming input in action:**
+
+1. **Send first message**: "What files are in this project?"
+2. **While it's responding, type and send**: "Show me package.json"  
+   → Notice it appears in the "📬 Queued Messages" panel
+3. **Send another**: "Search for the word 'streaming'"  
+   → Now you have 2 queued messages
+4. **Watch** as the agent finishes the first response, then automatically processes each queued message in order
+
 ### Example Prompts
 
 Try asking the agent questions like:
@@ -65,6 +100,8 @@ Try asking the agent questions like:
 - "Find all TypeScript files in the app directory"
 - "What's in the README?"
 - "Search for the word 'streaming' in this codebase"
+
+**Pro tip**: Send multiple related questions quickly to see them queue up!
 
 ### Features in Action
 
@@ -88,56 +125,72 @@ chat-streaming/
 ├── app/
 │   ├── api/
 │   │   └── chat/
-│   │       └── route.ts          # SSE streaming endpoint
-│   ├── page.tsx                   # Main chat UI
+│   │       └── route.ts          # SSE endpoint + session handling
+│   ├── page.tsx                   # Chat UI with queue visualization
 │   ├── layout.tsx                 # Root layout
 │   └── globals.css                # Global styles
 ├── lib/
+│   ├── session-manager.ts         # In-memory session + queue manager
 │   └── types.ts                   # TypeScript types
 ├── .env.local                     # Environment variables
+├── README.md                      # This file
+├── STREAMING_INPUT_GUIDE.md      # Detailed implementation guide
 └── package.json                   # Dependencies
 ```
 
-## How It Works
+## How Streaming Input Mode Works
 
-### 1. User sends a message
+### 1. User sends first message
 ```typescript
-fetch('/api/chat', {
-  method: 'POST',
-  body: JSON.stringify({ message: "What files are here?" })
-})
+POST /api/chat
+{ message: "Hello", sessionId: "session-123" }
 ```
+- Creates new session
+- Starts SSE stream
+- Begins async generator that pulls from queue
 
-### 2. Backend creates Claude Agent query
+### 2. User sends second message (while first is processing)
 ```typescript
+POST /api/chat
+{ message: "What files?", sessionId: "session-123" }
+```
+- Adds to existing session's queue
+- Returns immediately: `{ success: true, queued: true }`
+- Generator automatically pulls it when ready
+
+### 3. Async generator feeds Claude Agent SDK
+```typescript
+async function* generateMessagesFromQueue(sessionId) {
+  while (sessionManager.isSessionActive(sessionId)) {
+    const message = await sessionManager.getNextMessage(sessionId);
+    yield message; // Agent processes this
+  }
+}
+
 const agentQuery = query({
-  prompt: message,
-  options: {
-    cwd: process.cwd(),
-    permissionMode: 'bypassPermissions',
-    model: 'claude-sonnet-4-20250514',
-  },
+  prompt: generateMessagesFromQueue(sessionId),
+  options: { ... }
 });
 ```
 
-### 3. Stream events to frontend via SSE
+### 4. Promise-based instant delivery (no polling!)
 ```typescript
-for await (const msg of agentQuery) {
-  // Process different message types:
-  // - assistant: Full assistant messages with tool usage
-  // - stream_event: Incremental text updates
-  // - result: Final result with usage stats
-  sendEvent('content_block_delta', { delta });
-}
+// When generator asks for next message:
+const message = await sessionManager.getNextMessage(sessionId);
+// ↓ Blocks until message arrives
+
+// When new message is posted:
+sessionManager.addMessage(sessionId, message);
+// ↓ Immediately resolves the waiting Promise
 ```
 
-### 4. Frontend displays updates in real-time
+### 5. Frontend displays queued messages
 ```typescript
-// Handle SSE events
-if (event.type === 'content_block_delta') {
-  setCurrentMessage(prev => prev + event.delta);
-}
+// Shows in UI: "📬 Queued Messages (2)"
+// Updates as agent processes each one
 ```
+
+**For detailed implementation, see [STREAMING_INPUT_GUIDE.md](./STREAMING_INPUT_GUIDE.md)**
 
 ## Configuration
 

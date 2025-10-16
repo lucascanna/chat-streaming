@@ -3,15 +3,23 @@
 import { useState, useRef, useEffect } from 'react';
 import { Message, ToolUse, StreamEvent } from '@/lib/types';
 
+// Generate a unique session ID
+function generateSessionId(): string {
+  return `session-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+}
+
 export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [sessionId, setSessionId] = useState<string>(() => generateSessionId());
+  const [queuedMessages, setQueuedMessages] = useState<string[]>([]);
   const [currentStreamingMessage, setCurrentStreamingMessage] = useState<Message | null>(null);
   const [currentToolUses, setCurrentToolUses] = useState<ToolUse[]>([]);
   const [currentReasoning, setCurrentReasoning] = useState<string[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const hasActiveSession = useRef<boolean>(false);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -24,7 +32,7 @@ export default function ChatPage() {
   const sendMessage = async (messageText: string) => {
     if (!messageText.trim()) return;
 
-    // Add user message
+    // Add user message to UI
     const userMessage: Message = {
       id: Date.now().toString(),
       role: 'user',
@@ -34,6 +42,35 @@ export default function ChatPage() {
 
     setMessages((prev) => [...prev, userMessage]);
     setInput('');
+
+    // Check if there's already an active session
+    if (hasActiveSession.current && isStreaming) {
+      // Queue the message
+      console.log('Queueing message to existing session');
+      setQueuedMessages((prev) => [...prev, messageText]);
+      
+      try {
+        const response = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: messageText,
+            sessionId,
+          }),
+        });
+
+        const result = await response.json();
+        console.log('Message queued:', result);
+      } catch (error) {
+        console.error('Error queueing message:', error);
+      }
+      
+      return;
+    }
+
+    // Start a new session
+    console.log('Starting new session:', sessionId);
+    hasActiveSession.current = true;
     setIsStreaming(true);
 
     // Initialize streaming message
@@ -50,21 +87,13 @@ export default function ChatPage() {
     setCurrentReasoning([]);
 
     try {
-      // Close any existing connection
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-
       // Send message and establish SSE connection
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: messageText,
-          history: messages.map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
+          sessionId,
         }),
       });
 
@@ -107,6 +136,8 @@ export default function ChatPage() {
         ...streamingMsg,
         content: 'Error: Failed to get response',
       });
+      hasActiveSession.current = false;
+      setIsStreaming(false);
     }
   };
 
@@ -173,6 +204,28 @@ export default function ChatPage() {
         break;
       }
 
+      case 'new_user_message': {
+        // Agent is processing a queued message
+        const queueData = data as { messageNumber: number };
+        console.log('Processing queued message:', queueData.messageNumber);
+        
+        // Remove first queued message from the list
+        setQueuedMessages((prev) => prev.slice(1));
+        
+        // Optionally reset streaming message for new response
+        setCurrentStreamingMessage({
+          id: (Date.now() + 1).toString(),
+          role: 'assistant',
+          content: '',
+          timestamp: new Date(),
+          toolUses: [],
+          reasoning: [],
+        });
+        setCurrentToolUses([]);
+        setCurrentReasoning([]);
+        break;
+      }
+
       case 'message_end': {
         const finalMsg = data as Message;
         setMessages((prev) => [
@@ -188,6 +241,17 @@ export default function ChatPage() {
         setCurrentToolUses([]);
         setCurrentReasoning([]);
         setIsStreaming(false);
+        hasActiveSession.current = false;
+        break;
+      }
+
+      case 'session_end': {
+        console.log('Session ended');
+        hasActiveSession.current = false;
+        setIsStreaming(false);
+        setQueuedMessages([]);
+        // Generate new session ID for next conversation
+        setSessionId(generateSessionId());
         break;
       }
 
@@ -244,13 +308,32 @@ export default function ChatPage() {
       {/* Input Area */}
       <div className="bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 px-4 py-4">
         <form onSubmit={handleSubmit} className="max-w-4xl mx-auto">
+          {queuedMessages.length > 0 && (
+            <div className="mb-3 p-3 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
+              <p className="text-sm font-medium text-blue-800 dark:text-blue-300 mb-2">
+                📬 Queued Messages ({queuedMessages.length})
+              </p>
+              <div className="space-y-1">
+                {queuedMessages.map((msg, idx) => (
+                  <p key={idx} className="text-xs text-blue-700 dark:text-blue-400 truncate">
+                    {idx + 1}. {msg}
+                  </p>
+                ))}
+              </div>
+            </div>
+          )}
+          
           <div className="flex gap-3">
             <input
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask about your file system..."
-              disabled={false} // Allow sending while streaming
+              placeholder={
+                isStreaming
+                  ? 'Add another message to the queue...'
+                  : 'Ask about your file system...'
+              }
+              disabled={false} // Always allow input
               className="flex-1 px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white disabled:opacity-50"
             />
             <button
@@ -258,14 +341,25 @@ export default function ChatPage() {
               disabled={!input.trim()}
               className="px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-medium"
             >
-              Send
+              {isStreaming ? 'Queue' : 'Send'}
             </button>
           </div>
-          {isStreaming && (
+          
+          {isStreaming && queuedMessages.length === 0 && (
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-              You can send a new message while the response is being generated
+              💡 Send another message and it will be queued for processing
             </p>
           )}
+          
+          <div className="mt-2 flex items-center gap-4 text-xs text-gray-500 dark:text-gray-400">
+            <span>Session: {sessionId.substring(0, 20)}...</span>
+            {isStreaming && (
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
+                Active
+              </span>
+            )}
+          </div>
         </form>
       </div>
     </div>
